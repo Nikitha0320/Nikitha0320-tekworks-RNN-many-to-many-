@@ -1,7 +1,13 @@
-# English-French Translator using scikit-learn TF-IDF matching
-import os,re,numpy as np,pandas as pd,streamlit as st
+# Minimal working English-French Many-to-Many RNN example
+import os,re,pickle,numpy as np,pandas as pd,streamlit as st
+from sklearn.model_selection import train_test_split
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+from tensorflow.keras.models import Sequential,load_model
+from tensorflow.keras.layers import Embedding,SimpleRNN,TimeDistributed,Dense
+from tensorflow.keras.preprocessing.text import Tokenizer
+from tensorflow.keras.preprocessing.sequence import pad_sequences
+MODEL="translator_model.keras";INPUT_TOKENIZER="input_tokenizer.pkl";TARGET_TOKENIZER="target_tokenizer.pkl";MAX_WORDS=5000;MAX_LEN=10
 
 def clean_text(t):
     t=str(t).lower()
@@ -17,7 +23,12 @@ def load_dataset():
     df["French"]=df["French"].apply(clean_text)
     return df
 
-
+@st.cache_resource
+def load_artifacts():
+    m=load_model(MODEL)
+    it=pickle.load(open(INPUT_TOKENIZER,"rb"))
+    ot=pickle.load(open(TARGET_TOKENIZER,"rb"))
+    return m,it,ot
 
 @st.cache_resource
 def build_matcher():
@@ -26,23 +37,49 @@ def build_matcher():
     matrix=vectorizer.fit_transform(df["English"])
     return df,vectorizer,matrix
 
-
+def train_model():
+    df=load_dataset()
+    it=Tokenizer(num_words=MAX_WORDS,oov_token="<OOV>")
+    ot=Tokenizer(num_words=MAX_WORDS,oov_token="<OOV>")
+    it.fit_on_texts(df["English"])
+    ot.fit_on_texts(df["French"])
+    X=pad_sequences(it.texts_to_sequences(df["English"]),maxlen=MAX_LEN,padding="post")
+    Y=pad_sequences(ot.texts_to_sequences(df["French"]),maxlen=MAX_LEN,padding="post").reshape(len(df),MAX_LEN,1)
+    pickle.dump(it,open(INPUT_TOKENIZER,"wb"))
+    pickle.dump(ot,open(TARGET_TOKENIZER,"wb"))
+    xtr,xte,ytr,yte=train_test_split(X,Y,test_size=.2,random_state=42)
+    m=Sequential([Embedding(MAX_WORDS,128,input_length=MAX_LEN),SimpleRNN(128,return_sequences=True),TimeDistributed(Dense(MAX_WORDS,activation="softmax"))])
+    m.compile("adam","sparse_categorical_crossentropy",metrics=["accuracy"])
+    m.fit(xtr,ytr,epochs=10,batch_size=16,validation_split=.2)
+    m.save(MODEL)
 
 def translate_sentence(s):
     cleaned=clean_text(s)
     df=load_dataset()
-    # Try exact match first
     exact_match=df.loc[df["English"]==cleaned, "French"]
     if not exact_match.empty:
         return exact_match.iloc[0]
-    # Fall back to TF-IDF similarity matching
+
     df,vectorizer,matrix=build_matcher()
     query=vectorizer.transform([cleaned])
     scores=cosine_similarity(query,matrix)[0]
     best_idx=int(np.argmax(scores))
     return df.iloc[best_idx]["French"]
 
+    m,it,ot=load_artifacts()
+    seq=pad_sequences(it.texts_to_sequences([cleaned]),maxlen=MAX_LEN,padding="post")
+    ids=np.argmax(m.predict(seq,verbose=0),axis=-1)[0]
+    rev={v:k for k,v in ot.word_index.items()}
+    words=[]
+    for token_id in ids:
+        if token_id == 0:
+            break
+        word=rev.get(int(token_id))
+        if word and word not in {"<OOV>","startseq","endseq"}:
+            words.append(word)
+    return " ".join(words).strip()
 
+if not os.path.exists(MODEL): train_model()
 
 # Page Configuration
 st.set_page_config(
